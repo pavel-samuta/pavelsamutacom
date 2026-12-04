@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AiStrategyView } from './components/AiStrategyView.tsx';
+import { AuditChatbot } from './components/AuditChatbot.tsx';
+import { ExportReportModal } from './components/ExportReportModal.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 import { RegistryView } from './components/RegistryView.tsx';
 import { SemanticsView } from './components/SemanticsView.tsx';
 import { Sidebar, type IssueFilter } from './components/Sidebar.tsx';
+import { SiteTopology3D } from './components/SiteTopology3D.tsx';
 import { TopBar } from './components/TopBar.tsx';
+import { useAuth } from './contexts/AuthContext.tsx';
 import { classifyUrl, INITIAL_TARGET_URLS } from './data/targetUrls.ts';
 import type {
   ActiveTab,
@@ -12,8 +16,13 @@ import type {
   AiSiteAudit,
   PageAuditResult,
   PageSection,
+  SpecificSeoIssueFilter,
 } from './types/audit.ts';
-import { computeInboundLinksMap } from './utils/auditAnalytics.ts';
+import {
+  computeFleschKincaidReadability,
+  computeInboundLinksMap,
+  matchesSpecificSeoIssue,
+} from './utils/auditAnalytics.ts';
 import { exportAuditCsv, exportAuditMarkdown } from './utils/exporters.ts';
 
 const STORAGE_KEY = 'pavelsamuta_audit_v1';
@@ -54,6 +63,7 @@ function loadSavedState(): {
 }
 
 export default function App() {
+  const { user, authError, clearAuthError, getAccessToken } = useAuth();
   const initial = useMemo(() => loadSavedState(), []);
   const [pages, setPages] = useState<PageAuditResult[]>(initial.pages);
   const [siteAudit, setSiteAudit] = useState<AiSiteAudit | null>(initial.siteAudit);
@@ -61,16 +71,24 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [selectedSection, setSelectedSection] = useState<PageSection | 'all'>('all');
   const [issueFilter, setIssueFilter] = useState<IssueFilter>('all');
+  const [specificIssueFilter, setSpecificIssueFilter] =
+    useState<SpecificSeoIssueFilter | null>(null);
   const [selectedUrl, setSelectedUrl] = useState<string | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
 
   const [isScanning, setIsScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [storageRefreshSignal, setStorageRefreshSignal] = useState(0);
   const stopRequestedRef = useRef(false);
   const pagesRef = useRef(pages);
   pagesRef.current = pages;
+  const siteAuditRef = useRef(siteAudit);
+  siteAuditRef.current = siteAudit;
+  const hydratedUidRef = useRef<string | null>(null);
+  const skipNextRemoteSaveRef = useRef(false);
 
-  // Persist to localStorage (excluding large raw extractedText if huge, keep up to 4KB)
+  // Persist to localStorage (excluding large raw extractedText if huge, keep up to 4.5KB)
   useEffect(() => {
     try {
       const compactPages = pages.map((p) => ({
@@ -86,7 +104,142 @@ export default function App() {
     }
   }, [pages, siteAudit]);
 
+  // Hydrate saved user snapshot on sign-in
+  useEffect(() => {
+    if (!user) {
+      hydratedUidRef.current = null;
+      return;
+    }
+    if (hydratedUidRef.current === user.uid) return;
+
+    let cancelled = false;
+    const uid = user.uid;
+
+    const hydrate = async () => {
+      try {
+        const token = await getAccessToken();
+        if (!token || cancelled) return;
+
+        const response = await fetch('/api/user/audit-state', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!response.ok || cancelled) return;
+
+        const data = (await response.json()) as {
+          snapshot?: {
+            pages?: PageAuditResult[];
+            siteAudit?: AiSiteAudit | null;
+          } | null;
+        };
+        if (cancelled) return;
+
+        const remotePages = data.snapshot?.pages;
+        if (Array.isArray(remotePages) && remotePages.length > 0) {
+          const sanitizedPages = remotePages.map((p) =>
+            p.status === 'scanning' ? { ...p, status: 'idle' as const } : p,
+          );
+          skipNextRemoteSaveRef.current = true;
+          setPages(sanitizedPages);
+          if (data.snapshot?.siteAudit !== undefined) {
+            setSiteAudit(data.snapshot.siteAudit ?? null);
+          }
+        } else if (pagesRef.current.some((p) => p.status === 'done')) {
+          await fetch('/api/user/audit-state', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              domain: 'pavelsamuta.com',
+              pages: pagesRef.current.map((p) => ({
+                ...p,
+                extractedText: p.extractedText?.slice(0, 4500),
+              })),
+              siteAudit: siteAuditRef.current,
+            }),
+          });
+        }
+
+        hydratedUidRef.current = uid;
+      } catch {
+        hydratedUidRef.current = uid;
+      }
+    };
+
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, getAccessToken]);
+
+  // Debounced persistence of snapshot changes when signed in
+  useEffect(() => {
+    if (!user || isScanning || hydratedUidRef.current !== user.uid) return;
+    if (skipNextRemoteSaveRef.current) {
+      skipNextRemoteSaveRef.current = false;
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      const syncState = async () => {
+        try {
+          const token = await getAccessToken();
+          if (!token) return;
+          const compactPages = pages.map((p) => ({
+            ...p,
+            extractedText: p.extractedText?.slice(0, 4500),
+          }));
+          const putRes = await fetch('/api/user/audit-state', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              domain: 'pavelsamuta.com',
+              pages: compactPages,
+              siteAudit,
+            }),
+          });
+          if (putRes.ok) {
+            setStorageRefreshSignal((n) => n + 1);
+          }
+        } catch {
+          // Non-blocking background sync
+        }
+      };
+      void syncState();
+    }, 1500);
+
+    return () => clearTimeout(timer);
+  }, [user, pages, siteAudit, isScanning, getAccessToken]);
+
   const inboundMap = useMemo(() => computeInboundLinksMap(pages), [pages]);
+
+  const hasActiveFilter =
+    selectedSection !== 'all' ||
+    issueFilter !== 'all' ||
+    specificIssueFilter !== null;
+  const filteredPagesForExport = useMemo(() => {
+    return pages.filter((p) => {
+      if (selectedSection !== 'all' && p.section !== selectedSection) return false;
+      const crit = (p.issues ?? []).filter((i) => i.severity === 'critical').length;
+      const warn = (p.issues ?? []).filter((i) => i.severity === 'warning').length;
+      if (issueFilter === 'critical' && crit === 0) return false;
+      if (issueFilter === 'warning' && (crit > 0 || warn === 0)) return false;
+      if (issueFilter === 'clean' && (p.status !== 'done' || crit > 0 || warn > 0)) {
+        return false;
+      }
+      if (issueFilter === 'pending' && p.status !== 'idle' && p.status !== 'scanning') {
+        return false;
+      }
+      if (specificIssueFilter && !matchesSpecificSeoIssue(p, specificIssueFilter)) {
+        return false;
+      }
+      return true;
+    });
+  }, [pages, selectedSection, issueFilter, specificIssueFilter]);
 
   const scannedCount = useMemo(
     () => pages.filter((p) => p.status === 'done' || p.status === 'error').length,
@@ -128,16 +281,63 @@ export default function App() {
           resultMap.set(r.url, r);
         }
 
-        setPages((prev) =>
-          prev.map((p) => {
+        setPages((prev) => {
+          const next = prev.map((p) => {
             const updated = resultMap.get(p.url);
             if (!updated) return p;
             return {
               ...updated,
               aiAudit: p.aiAudit,
             };
-          }),
-        );
+          });
+          pagesRef.current = next;
+          return next;
+        });
+      }
+
+      if (user && targetUrls.length > 1 && !stopRequestedRef.current) {
+        try {
+          const token = await getAccessToken();
+          if (token) {
+            const latestPages = pagesRef.current;
+            const donePages = latestPages.filter((p) => p.status === 'done');
+            const criticalCount = latestPages.filter((p) =>
+              (p.issues ?? []).some((iss) => iss.severity === 'critical'),
+            ).length;
+            const warningCount = latestPages.filter(
+              (p) =>
+                !(p.issues ?? []).some((iss) => iss.severity === 'critical') &&
+                (p.issues ?? []).some((iss) => iss.severity === 'warning'),
+            ).length;
+            const scores = donePages
+              .map((p) => computeFleschKincaidReadability(p).score)
+              .filter((s): s is number => s !== null);
+            const avgReadability =
+              scores.length > 0
+                ? (scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(1)
+                : null;
+
+            const runRes = await fetch('/api/user/audit-runs', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                domain: 'pavelsamuta.com',
+                scannedCount: donePages.length,
+                criticalCount,
+                warningCount,
+                avgReadability,
+              }),
+            });
+            if (runRes.ok) {
+              setStorageRefreshSignal((n) => n + 1);
+            }
+          }
+        } catch {
+          // Non-blocking background run history record
+        }
       }
     } catch (err) {
       setScanError(
@@ -151,7 +351,7 @@ export default function App() {
     } finally {
       setIsScanning(false);
     }
-  }, []);
+  }, [user, getAccessToken]);
 
   // Auto-start scan on first load if nothing scanned yet
   const autoStartedRef = useRef(false);
@@ -225,17 +425,30 @@ export default function App() {
   const handleNavigateRegistry = (
     section: PageSection | 'all',
     filter: IssueFilter,
+    specificIssue?: SpecificSeoIssueFilter,
   ) => {
     setSelectedSection(section);
     setIssueFilter(filter);
+    setSpecificIssueFilter(specificIssue ?? null);
     setActiveTab('registry');
   };
 
   const handleInspectUrl = (url: string) => {
     setSelectedSection('all');
     setIssueFilter('all');
+    setSpecificIssueFilter(null);
     setSelectedUrl(url);
     setActiveTab('registry');
+  };
+
+  const handleClearLocalCache = () => {
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    setPages(createInitialPages());
+    setSiteAudit(null);
   };
 
   return (
@@ -253,9 +466,15 @@ export default function App() {
         <Sidebar
           pages={pages}
           selectedSection={selectedSection}
-          onSelectSection={setSelectedSection}
+          onSelectSection={(section) => {
+            setSelectedSection(section);
+            setSpecificIssueFilter(null);
+          }}
           issueFilter={issueFilter}
-          onSelectIssueFilter={setIssueFilter}
+          onSelectIssueFilter={(filter) => {
+            setIssueFilter(filter);
+            setSpecificIssueFilter(null);
+          }}
           activeTab={activeTab}
           onTabChange={setActiveTab}
           isScanning={isScanning}
@@ -265,6 +484,7 @@ export default function App() {
           onExportMarkdown={() =>
             exportAuditMarkdown(pages, inboundMap, siteAudit)
           }
+          onOpenExportModal={() => setExportModalOpen(true)}
           onAddUrls={handleAddUrls}
           onRescanAll={handleRescanAll}
           mobileOpen={mobileSidebarOpen}
@@ -272,13 +492,26 @@ export default function App() {
         />
 
         <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 overflow-y-auto">
+          {authError && (
+            <div className="mb-4 p-3 border border-amber-200 bg-amber-50 text-xs text-amber-800 rounded-md flex items-center justify-between gap-4">
+              <span>{authError}</span>
+              <button
+                type="button"
+                onClick={clearAuthError}
+                className="font-semibold underline cursor-pointer shrink-0"
+              >
+                Скрыть
+              </button>
+            </div>
+          )}
+
           {scanError && (
             <div className="mb-6 p-3 border border-red-200 bg-red-50 text-xs text-red-700 rounded-md flex items-center justify-between gap-4">
               <span>{scanError}</span>
               <button
                 type="button"
                 onClick={() => setScanError(null)}
-                className="font-semibold underline cursor-pointer"
+                className="font-semibold underline cursor-pointer shrink-0"
               >
                 Скрыть
               </button>
@@ -293,6 +526,10 @@ export default function App() {
               onStartScan={handleStartScan}
               onNavigateRegistry={handleNavigateRegistry}
               onNavigateTab={setActiveTab}
+              onOpenExportModal={() => setExportModalOpen(true)}
+              onInspectUrl={handleInspectUrl}
+              storageRefreshSignal={storageRefreshSignal}
+              onLocalCacheCleared={handleClearLocalCache}
             />
           )}
 
@@ -302,6 +539,8 @@ export default function App() {
               inboundMap={inboundMap}
               selectedSection={selectedSection}
               issueFilter={issueFilter}
+              specificIssueFilter={specificIssueFilter}
+              onClearSpecificIssue={() => setSpecificIssueFilter(null)}
               selectedUrl={selectedUrl}
               onSelectUrl={setSelectedUrl}
               onRescanPage={handleRescanPage}
@@ -317,16 +556,36 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'topology3d' && (
+            <SiteTopology3D
+              pages={pages}
+              onInspectUrl={handleInspectUrl}
+            />
+          )}
+
           {activeTab === 'strategy' && (
             <AiStrategyView
               pages={pages}
               inboundMap={inboundMap}
               siteAudit={siteAudit}
               onSaveSiteAudit={setSiteAudit}
+              onInspectUrl={handleInspectUrl}
             />
           )}
         </main>
       </div>
+
+      <ExportReportModal
+        isOpen={exportModalOpen}
+        onClose={() => setExportModalOpen(false)}
+        allPages={pages}
+        filteredPages={filteredPagesForExport}
+        hasActiveFilter={hasActiveFilter}
+        inboundMap={inboundMap}
+        siteAudit={siteAudit}
+      />
+
+      <AuditChatbot pages={pages} inboundMap={inboundMap} />
     </div>
   );
 }

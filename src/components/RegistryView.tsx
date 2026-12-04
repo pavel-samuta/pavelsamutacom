@@ -6,19 +6,50 @@ import {
   Clock,
   Loader2,
   Search,
+  X,
 } from 'lucide-react';
 import { SECTION_LABELS } from '../data/targetUrls.ts';
-import type { AiPageAudit, PageAuditResult, PageSection } from '../types/audit.ts';
+import type {
+  AiPageAudit,
+  PageAuditResult,
+  PageSection,
+  ReadabilityMetrics,
+  ReadabilityTier,
+  SpecificSeoIssueFilter,
+} from '../types/audit.ts';
+import {
+  CRITICAL_SEO_CHECKLIST,
+  computeFleschKincaidReadability,
+  matchesSpecificSeoIssue,
+} from '../utils/auditAnalytics.ts';
 import { PageInspector } from './PageInspector.tsx';
 import type { IssueFilter } from './Sidebar.tsx';
 
-type SortKey = 'default' | 'issues' | 'words_asc' | 'words_desc' | 'speed' | 'inbound';
+type SortKey =
+  | 'default'
+  | 'issues'
+  | 'words_asc'
+  | 'words_desc'
+  | 'fk_asc'
+  | 'fk_desc'
+  | 'speed'
+  | 'inbound';
+
+const READABILITY_COLOR: Record<ReadabilityTier, string> = {
+  easy: 'text-emerald-700',
+  optimal: 'text-blue-700',
+  hard: 'text-amber-600',
+  very_hard: 'text-red-600',
+  insufficient: 'text-slate-400',
+};
 
 interface RegistryViewProps {
   pages: PageAuditResult[];
   inboundMap: Map<string, string[]>;
   selectedSection: PageSection | 'all';
   issueFilter: IssueFilter;
+  specificIssueFilter: SpecificSeoIssueFilter | null;
+  onClearSpecificIssue: () => void;
   selectedUrl: string | null;
   onSelectUrl: (url: string | null) => void;
   onRescanPage: (url: string) => void;
@@ -30,6 +61,8 @@ export function RegistryView({
   inboundMap,
   selectedSection,
   issueFilter,
+  specificIssueFilter,
+  onClearSpecificIssue,
   selectedUrl,
   onSelectUrl,
   onRescanPage,
@@ -37,6 +70,14 @@ export function RegistryView({
 }: RegistryViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<SortKey>('default');
+
+  const readabilityMap = useMemo(() => {
+    const map = new Map<string, ReadabilityMetrics>();
+    for (const p of pages) {
+      map.set(p.url, computeFleschKincaidReadability(p));
+    }
+    return map;
+  }, [pages]);
 
   const filteredPages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -55,6 +96,10 @@ export function RegistryView({
         return false;
       }
       if (issueFilter === 'pending' && p.status !== 'idle' && p.status !== 'scanning') {
+        return false;
+      }
+
+      if (specificIssueFilter && !matchesSpecificSeoIssue(p, specificIssueFilter)) {
         return false;
       }
 
@@ -90,6 +135,16 @@ export function RegistryView({
       if (sortBy === 'words_desc') {
         return (b.wordCount ?? -1) - (a.wordCount ?? -1);
       }
+      if (sortBy === 'fk_asc') {
+        const aScore = readabilityMap.get(a.url)?.score ?? 999;
+        const bScore = readabilityMap.get(b.url)?.score ?? 999;
+        return aScore - bScore;
+      }
+      if (sortBy === 'fk_desc') {
+        const aScore = readabilityMap.get(a.url)?.score ?? -1;
+        const bScore = readabilityMap.get(b.url)?.score ?? -1;
+        return bScore - aScore;
+      }
       if (sortBy === 'speed') {
         return (b.responseTimeMs ?? -1) - (a.responseTimeMs ?? -1);
       }
@@ -101,7 +156,33 @@ export function RegistryView({
       }
       return 0;
     });
-  }, [pages, selectedSection, issueFilter, searchQuery, sortBy, inboundMap]);
+  }, [
+    pages,
+    selectedSection,
+    issueFilter,
+    specificIssueFilter,
+    searchQuery,
+    sortBy,
+    inboundMap,
+    readabilityMap,
+  ]);
+
+  const activeChecklistItem = useMemo(
+    () =>
+      specificIssueFilter
+        ? CRITICAL_SEO_CHECKLIST.find((c) => c.id === specificIssueFilter) ?? null
+        : null,
+    [specificIssueFilter],
+  );
+
+  const avgReadability = useMemo(() => {
+    const scored = filteredPages
+      .map((p) => readabilityMap.get(p.url)?.score)
+      .filter((s): s is number => s !== null && s !== undefined);
+    if (scored.length === 0) return null;
+    const sum = scored.reduce((acc, v) => acc + v, 0);
+    return Math.round((sum / scored.length) * 10) / 10;
+  }, [filteredPages, readabilityMap]);
 
   const selectedPage = useMemo(
     () => pages.find((p) => p.url === selectedUrl) ?? null,
@@ -123,7 +204,15 @@ export function RegistryView({
           />
         </div>
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-3 shrink-0">
+          {avgReadability !== null && (
+            <span
+              title="Средний индекс читаемости Flesch-Kincaid (рус. адаптация Оборневой) по отфильтрованным страницам: 40–60 оптимально для технических B2B-текстов"
+              className="text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap"
+            >
+              Ср. читаемость FK: <strong className="text-slate-900">{avgReadability}</strong>
+            </span>
+          )}
           <span className="text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap">
             Показано: {filteredPages.length}
           </span>
@@ -137,11 +226,39 @@ export function RegistryView({
             <option value="issues">Сначала больше проблем</option>
             <option value="words_asc">Меньше слов (тонкий контент)</option>
             <option value="words_desc">Больше слов</option>
+            <option value="fk_asc">Сложный текст (низкий FK)</option>
+            <option value="fk_desc">Легкий текст (высокий FK)</option>
             <option value="speed">Медленный ответ (мс)</option>
             <option value="inbound">Меньше входящих ссылок</option>
           </select>
         </div>
       </div>
+
+      {/* Active Checklist Filter Banner */}
+      {activeChecklistItem && (
+        <div className="px-4 py-2.5 bg-red-50/70 border border-red-200 rounded-md flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertOctagon className="w-4 h-4 text-red-600 shrink-0" />
+            <span className="text-slate-700">
+              Фильтр чек-листа SEO:{' '}
+              <strong className="text-slate-900">
+                «{activeChecklistItem.title}»
+              </strong>
+            </span>
+            <span className="font-mono tabular-nums text-red-700 font-semibold">
+              ({filteredPages.length} стр.)
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onClearSpecificIssue}
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+            Сбросить фильтр
+          </button>
+        </div>
+      )}
 
       {/* Split Workspace: Table + Inspector */}
       <div
@@ -161,6 +278,12 @@ export function RegistryView({
                   <th className="py-2.5 px-4">Страница и заголовок</th>
                   <th className="py-2.5 px-3 text-right">HTTP</th>
                   <th className="py-2.5 px-3 text-right">Слова</th>
+                  <th
+                    className="py-2.5 px-3 text-right"
+                    title="Индекс читаемости Flesch-Kincaid (0–100): выше = проще; 40–60 норма для технического B2B"
+                  >
+                    Читаемость (FK)
+                  </th>
                   <th className="py-2.5 px-3 text-right">Title / Desc</th>
                   <th className="py-2.5 px-3 text-right">Вход. ссыл.</th>
                   <th className="py-2.5 px-4 text-right">Диагностика</th>
@@ -170,7 +293,7 @@ export function RegistryView({
                 {filteredPages.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={6}
+                      colSpan={7}
                       className="py-10 text-center text-sm text-slate-500"
                     >
                       Нет страниц, подходящих под выбранные фильтры.
@@ -236,6 +359,31 @@ export function RegistryView({
 
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
                           {p.status === 'done' ? p.wordCount ?? 0 : '—'}
+                        </td>
+
+                        <td
+                          className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap"
+                          title={(() => {
+                            const fk = readabilityMap.get(p.url);
+                            if (!fk || fk.score === null) return fk?.tierLabel ?? '';
+                            return `${fk.tierLabel} · ${fk.avgWordsPerSentence} сл./предл. · ${fk.avgSyllablesPerWord} сл./слово · Уровень: ${fk.gradeLevel}`;
+                          })()}
+                        >
+                          {(() => {
+                            if (p.status !== 'done') return <span className="text-slate-400">—</span>;
+                            const fk = readabilityMap.get(p.url);
+                            if (!fk || fk.score === null) {
+                              return <span className="text-slate-400">{fk?.shortLabel ?? '—'}</span>;
+                            }
+                            return (
+                              <span className={READABILITY_COLOR[fk.tier]}>
+                                <span className="font-semibold">{fk.score.toFixed(1)}</span>
+                                <span className="text-[11px] font-sans ml-1 opacity-85">
+                                  {fk.shortLabel}
+                                </span>
+                              </span>
+                            );
+                          })()}
                         </td>
 
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">

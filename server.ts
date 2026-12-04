@@ -5,14 +5,30 @@ import express from 'express';
 import * as cheerio from 'cheerio';
 import { GoogleGenAI, Type } from '@google/genai';
 import { classifyUrl } from './src/data/targetUrls.ts';
+import {
+  deleteUserAuditRuns,
+  deleteUserPageSnapshots,
+  getUserStorageInventory,
+  loadUserAuditState,
+  pruneUserSnapshotPages,
+  recordUserAuditRun,
+  saveUserAuditState,
+} from './src/db/audits.ts';
+import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import type {
   AiPageAudit,
   AiSiteAudit,
   AuditIssue,
+  CompetitorAuditResult,
   HeadingItem,
   PageAuditResult,
   PageSection,
 } from './src/types/audit.ts';
+import {
+  computeFleschKincaidReadability,
+  computeLighthouseMetrics,
+  extractTopKeywordsFromText,
+} from './src/utils/auditAnalytics.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -54,6 +70,16 @@ function countWords(text: string): number {
   return cleaned.split(/\s+/).filter((w) => /[a-zA-Zа-яА-ЯёЁ0-9]/.test(w)).length;
 }
 
+const NETHOUSE_PLATFORM_GUIDE = `Профиль проекта: сайт pavelsamuta.com — коммерческий B2B-сайт инженерного решения с сопровождением до изготовления и воспроизводимого результата (не просто «лендинг чертежей»). Основные задачи: превращение производственной проблемы (простой линии, недоступный импортный узел, дорогая/нестабильная конструкция, застрявшая разработка) в квалифицированное обращение и передача материалов внутри предприятия (инженер → технический директор → руководитель).
+Главный смысловой разрыв, который важно устранять: на главной первый заголовок задаёт узкую рамку («Реверс-инжиниринг деталей и разработка КД в СНГ»), хотя по содержанию предлагается техническое ведение задачи до согласованного результата и воспроизводимого изготовления («Чертёж — не продукт»).
+Существующие сильные факты (нужно не добавлять новые цифры, а раскрыть базу расчёта по 6 блокам — исходная ситуация, ограничение, роль, инженерное изменение, проверка, экономический результат): -35% себестоимости корпуса, -15% производственного цикла, комплект шестерён ~$500 с ресурсом 2,5x, экономический эффект для Жодинской ТЭЦ ~$4,7 млн.
+Платформа сайта: конструктор сайтов Nethouse (https://nethouse.ru/, инструкции https://nethouse.ru/about/instructions).
+Учитывай реальные разделы и ограничения Nethouse CMS:
+- Редактирование сайта: «Каталог товаров и услуги» (/services), «Статьи» (/articles), «Фотогалерея» (/photoalbums/ID — числовые ID назначает Nethouse автоматически), «Контактная информация», «Доставка и текстовые страницы» (отдельные посадочные под сценарии входа и документы для передачи внутри предприятия), «Меню», «Элементы оформления», «Лид-форма и счетчик для акций», Редактор 2.0.
+- Документы для внутренней передачи: вместо технических имён PDF (например, MediaKit_Pavel_Samuta_2026_10_pages.pdf) использовать понятные названия без открытия («Павел Самута: компетенции, проекты и порядок работы»), кейс на 1 страницу, чек-лист исходных данных, памятку заказа аналога, критерии приёмки и краткую записку руководителю.
+- Настройка сайта: «SEO-настройки» (Title, Description, H1, robots/индексация, ЧПУ текстовых страниц и статей), «Основные настройки» и «Домены» (HTTPS, склейка www, скрытие копирайта Nethouse), «Дизайн сайта» (адаптивные шаблоны), «Виджеты и приложения» (онлайн-консультант, Яндекс Метрика с Вебвизором, вставка произвольного кода / Schema.org JSON-LD в head).
+- НЕ предлагай правку .htaccess, nginx.conf, серверного PHP/JS-кода или произвольную смену URL фотоальбомов без возможностей панели Nethouse. Указывай конкретный раздел панели Nethouse для каждого исправления.`;
+
 function buildDeterministicIssues(
   page: Omit<PageAuditResult, 'issues' | 'status'>,
 ): AuditIssue[] {
@@ -93,7 +119,7 @@ function buildDeterministicIssues(
       title: 'Страница закрыта от индексации (noindex)',
       detail: `Мета-тег robots содержит директиву "${page.robots}".`,
       recommendation:
-        'Если страница должна привлекать органический трафик, удалите noindex.',
+        'В панели Nethouse («SEO-настройки» страницы или общие настройки индексации) откройте страницу для поисковых систем.',
     });
   }
 
@@ -105,7 +131,7 @@ function buildDeterministicIssues(
       title: `Медленный ответ сервера (${page.responseTimeMs} мс)`,
       detail: 'Время ответа превышает рекомендуемый порог в 1500 мс.',
       recommendation:
-        'Включите серверное кэширование, оптимизируйте изображения и скрипты CMS.',
+        'Сократите вес загружаемых изображений в каталоге/статьях и проверьте лишние скрипты в разделе Nethouse «Виджеты и приложения».',
     });
   }
 
@@ -119,7 +145,7 @@ function buildDeterministicIssues(
       title: 'Отсутствует тег <title>',
       detail: 'На странице не найден заголовок Title для поисковой выдачи.',
       recommendation:
-        'Добавьте уникальный <title> длиной 45–65 символов с основным коммерческим или информационным ключом.',
+        'Заполните поле Title в Nethouse («Редактирование страницы → SEO-настройки») длиной 45–65 символов с основным ключом.',
     });
   } else if (titleLen < 30) {
     issues.push({
@@ -129,7 +155,7 @@ function buildDeterministicIssues(
       title: `Слишком короткий Title (${titleLen} симв.)`,
       detail: `Текущий Title: «${page.title}». Не используется потенциал ключевых фраз.`,
       recommendation:
-        'Расширьте Title до 45–65 символов, добавив уточнение услуги, стандарта или выгоды.',
+        'В «SEO-настройки» Nethouse расширьте Title до 45–65 символов, добавив уточнение услуги, стандарта (ЕСКД/ГОСТ) или выгоды.',
     });
   } else if (titleLen > 70) {
     issues.push({
@@ -139,7 +165,7 @@ function buildDeterministicIssues(
       title: `Слишком длинный Title (${titleLen} симв.)`,
       detail: 'Заголовок может обрезаться в сниппете Google и Яндекса (норма до 65–70 символов).',
       recommendation:
-        'Сократите Title до 50–65 символов, вынеся главное ключевое слово в начало.',
+        'В «SEO-настройки» Nethouse сократите Title до 50–65 символов, вынеся главное ключевое слово в начало.',
     });
   }
 
@@ -153,7 +179,7 @@ function buildDeterministicIssues(
       title: 'Отсутствует Meta Description',
       detail: 'Поисковая система будет формировать сниппет из случайного фрагмента текста.',
       recommendation:
-        'Напишите продающий Meta Description (120–160 символов) с УТП и призывом к действию.',
+        'Заполните Description (120–160 символов) в карточке страницы Nethouse («SEO-настройки») с УТП и призывом к действию.',
     });
   } else if (descLen < 70) {
     issues.push({
@@ -163,7 +189,7 @@ function buildDeterministicIssues(
       title: `Короткий Meta Description (${descLen} симв.)`,
       detail: 'Описание короче 70 символов снижает кликабельность (CTR) в поиске.',
       recommendation:
-        'Дополните описание до 130–160 символов: укажите сроки, формат результата (ЕСКД/STEP/PDF) и географию/подход.',
+        'Дополните Description в «SEO-настройки» Nethouse до 130–160 символов: укажите сроки, формат выдачи (STEP/DXF/ЕСКД) и призыв.',
     });
   } else if (descLen > 175) {
     issues.push({
@@ -173,7 +199,7 @@ function buildDeterministicIssues(
       title: `Длинный Meta Description (${descLen} симв.)`,
       detail: 'Текст превышает 175 символов и будет обрезан многоточием в выдаче.',
       recommendation:
-        'Сожмите ключевой смысл в первые 145–160 символов.',
+        'Сожмите ключевой смысл в «SEO-настройки» Nethouse до 145–160 символов.',
     });
   }
 
@@ -259,10 +285,10 @@ function buildDeterministicIssues(
       detail: 'Не обнаружены структурированные данные Service, Article, FAQPage или BreadcrumbList.',
       recommendation:
         section === 'services'
-          ? 'Добавьте JSON-LD разметку Service + BreadcrumbList + FAQPage.'
+          ? 'Через настройки Nethouse («Виджеты и приложения» / произвольный HTML в <head> или вставку кода) добавьте JSON-LD Service + FAQPage.'
           : section === 'articles'
-            ? 'Добавьте JSON-LD разметку Article + Person (автор) + BreadcrumbList.'
-            : 'Добавьте Organization / LocalBusiness / FAQPage для расширенных сниппетов.',
+            ? 'Через вставку HTML-кода в Nethouse добавьте JSON-LD Article + Person (автор) + FAQPage.'
+            : 'Добавьте базовый JSON-LD Organization / LocalBusiness через раздел Nethouse «Виджеты и приложения / HTML-код».',
     });
   }
 
@@ -326,6 +352,19 @@ function buildDeterministicIssues(
     });
   }
 
+  // Broken links / dead hrefs inside content
+  if ((page.brokenHrefCount ?? 0) > 0) {
+    issues.push({
+      id: 'broken-links',
+      severity: 'critical',
+      category: 'technical',
+      title: `Битые или пустые ссылки (${page.brokenHrefCount} шт.)`,
+      detail: `В контентной зоне обнаружены ссылки с href="#", пустым href или javascript: (${page.brokenHrefCount} шт.).`,
+      recommendation:
+        'Замените заглушки на корректные URL или кнопки <button>, чтобы не терять ссылочный вес и доступность.',
+    });
+  }
+
   // Conversion checks
   if (section === 'services' && (page.ctaCount ?? 0) === 0 && (page.formsCount ?? 0) === 0) {
     issues.push({
@@ -335,7 +374,7 @@ function buildDeterministicIssues(
       title: 'На странице услуги не обнаружен явный CTA / форма заявки',
       detail: 'Потенциальный заказчик не видит прямого целевого действия в теле страницы.',
       recommendation:
-        'Разместите блок заказа расчета/консультации, кнопку отправки ТЗ и контакты мессенджеров в контенте услуги.',
+        'В Редакторе 2.0 Nethouse добавьте блок «Лид-форма», кнопку заказа в карточке «Каталог товаров и услуги» и ссылки на мессенджеры.',
     });
   }
 
@@ -348,6 +387,42 @@ function buildDeterministicIssues(
       detail: 'В основном контенте статьи нет внутренних ссылок (тупиковая страница без передачи веса).',
       recommendation:
         'Добавьте контекстные ссылки на релевантную услугу и 2–3 смежные статьи.',
+    });
+  }
+
+  if (page.hasUploadLimitationNotice) {
+    issues.push({
+      id: 'upload-limitation-notice',
+      severity: 'warning',
+      category: 'conversion',
+      title: 'Трение при отправке ТЗ: предупреждение «вложения не загружаются»',
+      detail: 'Форма на странице отправляет B2B-клиента вручную искать мессенджер вместо прямой загрузки фото детали или STEP-файла.',
+      recommendation:
+        'Замените стандартный блок на форму с полем загрузки файла (STEP/IGES/PDF/фото) через «Виджеты и приложения» Nethouse (Tally / Typeform / Яндекс Формы) либо добавьте 1-кликовую кнопку «Отправить STEP в Telegram».',
+    });
+  }
+
+  if ((page.pdfLinks?.length ?? 0) > 0) {
+    issues.push({
+      id: 'pdf-documents-detected',
+      severity: 'info',
+      category: 'content',
+      title: `Обнаружены ссылки на PDF (${page.pdfLinks?.length} шт.) вместо HTML-лонгридов`,
+      detail: 'PDF-файлы хуже ранжируются в поиске и неудобны для чтения и репоста со смартфона из Telegram/LinkedIn.',
+      recommendation:
+        'Опубликуйте ключевые материалы как веб-статьи в разделе Nethouse «Статьи» с H2/таблицами и Open Graph, оставив PDF кнопкой скачивания в конце.',
+    });
+  }
+
+  if (page.hasNethouseCopyright) {
+    issues.push({
+      id: 'nethouse-copyright-visible',
+      severity: 'info',
+      category: 'conversion',
+      title: 'В футере отображается копирайт конструктора Nethouse',
+      detail: 'Кнопка/подпись конструктора в подвале снижает восприятие статуса для B2B-контрактов на 5 000–30 000+ BYN.',
+      recommendation:
+        'Отключите отображение копирайта в панели Nethouse («Основные настройки» / «Платные услуги», инструкция «Как скрыть копирайт Nethouse?»).',
     });
   }
 
@@ -492,6 +567,8 @@ async function crawlSingleUrl(rawUrl: string): Promise<PageAuditResult> {
       'a[href*="t.me"], a[href*="telegram"], a[href*="wa.me"], a[href*="whatsapp"], a[href*="viber"]',
     ).length;
     const hasPriceMention = /(от\s+\d|byn|руб|₽|\$\s*\d)/i.test(rawText);
+    const ctaElements = $contentRoot
+      .find('button, input[type="submit"], a.btn, a.button, [class*="btn"], [class*="order"], [class*="feedback"], form, a[href^="tel:"], a[href*="t.me"], a[href*="wa.me"], a[href*="/contacts"]');
     const ctaCount = $contentRoot
       .find('button, input[type="submit"], a.btn, a.button, [class*="btn"], [class*="order"], [class*="feedback"]')
       .filter((_, el) => {
@@ -499,11 +576,61 @@ async function crawlSingleUrl(rawUrl: string): Promise<PageAuditResult> {
         return text.length > 0 || el.tagName?.toLowerCase() === 'input';
       }).length;
 
-    // Links inside content area (contextual links)
+    const allContentNodes = $contentRoot.find('*').toArray();
+    const totalNodesCount = Math.max(allContentNodes.length, 1);
+    const nodeIndexMap = new Map<object, number>();
+    allContentNodes.forEach((node, idx) => nodeIndexMap.set(node, idx));
+
+    let topCta = 0;
+    let middleCta = 0;
+    let bottomCta = 0;
+    const ctaLabelsSet = new Set<string>();
+
+    ctaElements.each((_, el) => {
+      const tag = el.tagName?.toLowerCase();
+      const rawLabel =
+        tag === 'input'
+          ? ($(el).attr('value') || 'Отправить').trim()
+          : $(el).text().replace(/\s+/g, ' ').trim();
+      if (tag !== 'form' && !rawLabel && tag !== 'input') return;
+      if (rawLabel && rawLabel.length <= 45) {
+        ctaLabelsSet.add(rawLabel);
+      } else if (tag === 'form') {
+        ctaLabelsSet.add('Форма заявки');
+      }
+
+      const idx = nodeIndexMap.get(el) ?? Math.floor(totalNodesCount * 0.5);
+      const ratio = idx / totalNodesCount;
+      if (ratio <= 0.28) {
+        topCta += 1;
+      } else if (ratio <= 0.72) {
+        middleCta += 1;
+      } else {
+        bottomCta += 1;
+      }
+    });
+
+    const ctaZones = {
+      top: topCta,
+      middle: middleCta,
+      bottom: bottomCta,
+      labels: Array.from(ctaLabelsSet).slice(0, 8),
+    };
+
+    // Links inside content area (contextual links) & PDF links across page
     const internalLinksSet = new Set<string>();
+    const pdfLinksSet = new Set<string>();
     let externalLinksCount = 0;
     let brokenHrefCount = 0;
     const baseOrigin = new URL(baseEntry.url).origin;
+
+    $('a[href]').each((_, el) => {
+      const href = $(el).attr('href')?.trim() ?? '';
+      if (/\.pdf(\?|$|#)/i.test(href)) {
+        const resolvedPdf = normalizeUrl(href, baseEntry.url);
+        if (resolvedPdf) pdfLinksSet.add(resolvedPdf);
+      }
+    });
 
     $contentRoot.find('a[href]').each((_, el) => {
       const href = $(el).attr('href')?.trim() ?? '';
@@ -534,6 +661,118 @@ async function crawlSingleUrl(rawUrl: string): Promise<PageAuditResult> {
     if (canonical) {
       const normCan = normalizeUrl(canonical, baseEntry.url);
       canonicalMatchesSelf = normCan === requestedNormalized || normCan === finalNormalized;
+    }
+
+    const fullBodyText = $('body').text().replace(/\s+/g, ' ').trim();
+    const hasViewport = $('meta[name="viewport"]').length > 0;
+    const hasAnalytics =
+      /mc\.yandex\.ru|ym\s*\(|googletagmanager\.com|gtag\s*\(/i.test(html);
+    const hasShareButtons =
+      $('.share-buttons, .ya-share2, [class*="share"], a[href*="t.me/share"], a[href*="vk.com/share"]').length > 0;
+    const trustMatches =
+      rawText.match(
+        /(отзыв|кейс|сертификат|договор|гарант|гост|ескд|портфолио|опыт\s+работ|лет\s+опыта)/gi,
+      ) ?? [];
+    const trustSignalsCount = trustMatches.length;
+
+    const hasFileUploadInput = $('input[type="file"]').length > 0;
+    const hasUploadLimitationNotice =
+      /(вложени[яе]\s+не\s+загружаются|файл[ы]?\s+не\s+прикрепляются|прикрепить\s+файл\s+не\s+получится|не\s+загружаются\s+файлы)/i.test(
+        fullBodyText,
+      );
+    const hasNethouseCopyright =
+      /(сделать\s+интернет-магазин|создать\s+сайт\s+на\s+nethouse|работает\s+на\s+nethouse|nethouse\.ru\/\?utm|nethouse-copyright)/i.test(
+        html,
+      );
+    const hasNarrowHoursMention =
+      /(0?9[:.]00\s*[-–—]\s*16[:.]00)/i.test(fullBodyText);
+    const heroSlice = rawText.slice(0, 2600);
+    const heroMetricMatches =
+      heroSlice.match(/(18\+\s*лет|600\+\s*проект)/gi) ?? [];
+    const hasDuplicateHeroMetrics = heroMetricMatches.length >= 3;
+    const hasTechLprTerms =
+      /(ескд|гост|допуск|step|dxf|чпу|кд\b|технадзор|fat\b)/i.test(rawText);
+    const hasBizLprTerms =
+      /(tco|nda|эдо|окупаемост|экономи[яи]|бюджет|стоимост[ьи]\s+просто|договор|\bрф\b|\bрб\b|\bрк\b|\$4[.,]7)/i.test(
+        rawText,
+      );
+    const hasDecisionMakerSegmentation = hasTechLprTerms && hasBizLprTerms;
+
+    const firstH1Lower = (h1List[0] ?? '').toLowerCase().replace(/ё/g, 'е');
+    const homepageNarrowH1Match =
+      (baseEntry.path === '/' || baseEntry.path === '') &&
+      /реверс-инжиниринг/.test(firstH1Lower) &&
+      /разработка\s+кд/.test(firstH1Lower);
+
+    const hasDrawingNotProductBlock =
+      /(черт[её]ж\s*[—–-]\s*не\s*продукт)/i.test(fullBodyText);
+
+    const hasResponsibilityBoundaries =
+      /(границ[ыа]\s+ответственност|критери[ий]\s+при[её]мк|контрольн[ыех]+\s+точ|при[её]мк[аи]\s+этап|согласованн[ого]+\s+результат)/i.test(
+        fullBodyText,
+      );
+
+    const caseClaimsFound: string[] = [];
+    if (/(35%|на\s+35\s*%)/i.test(fullBodyText)) caseClaimsFound.push('35%-casing');
+    if (/(15%|цикл.{0,25}15)/i.test(fullBodyText)) caseClaimsFound.push('15%-cycle');
+    if (/(\$\s*500|500\s*\$|2[.,]5\s*раз)/i.test(fullBodyText)) {
+      caseClaimsFound.push('500-2.5x-gears');
+    }
+    if (/(4[.,]7\s*млн|жодинск)/i.test(fullBodyText)) {
+      caseClaimsFound.push('4.7m-zhodino');
+    }
+
+    const pdfList = Array.from(pdfLinksSet).slice(0, 20);
+    const technicalPdfFilenames = pdfList
+      .map((u) => {
+        try {
+          return decodeURIComponent(new URL(u).pathname.split('/').pop() || '');
+        } catch {
+          return u.split('/').pop() || '';
+        }
+      })
+      .filter((name) =>
+        /^[A-Za-z0-9_.-]+$/.test(name) || /(_|202\d|\d+_pages)/i.test(name),
+      );
+
+    const repeatedCycleMatches =
+      fullBodyText.match(
+        /(без\s+(готового\s+)?тз|полн(ый|ого)\s+цикл|от\s+идеи\s+до\s+изготовления|сопровождени[ея]\s+до)/gi,
+      ) ?? [];
+    const repeatedCycleMentions = repeatedCycleMatches.length;
+
+    const navLinks: Array<{ text: string; path: string; href: string }> = [];
+    if (baseEntry.section === 'core') {
+      const seenNav = new Set<string>();
+      $('header a, nav a, .menu a').each((_, el) => {
+        const text = $(el).text().replace(/\s+/g, ' ').trim();
+        const rawHref = $(el).attr('href')?.trim() ?? '';
+        if (
+          !text ||
+          !rawHref ||
+          rawHref === '#' ||
+          rawHref.startsWith('tel:') ||
+          rawHref.startsWith('mailto:') ||
+          /t\.me|wa\.me|whatsapp|telegram|viber|Поделиться/i.test(
+            `${text} ${rawHref}`,
+          )
+        ) {
+          return;
+        }
+        const resolved = normalizeUrl(rawHref, baseEntry.url);
+        if (!resolved) return;
+        try {
+          const parsed = new URL(resolved);
+          if (parsed.origin !== baseOrigin) return;
+          const navPath = parsed.pathname || '/';
+          const key = `${text}::${navPath}`;
+          if (seenNav.has(key)) return;
+          seenNav.add(key);
+          navLinks.push({ text, path: navPath, href: resolved });
+        } catch {
+          // Ignore malformed nav URL
+        }
+      });
     }
 
     const partialResult: Omit<PageAuditResult, 'issues' | 'status'> = {
@@ -575,6 +814,7 @@ async function crawlSingleUrl(rawUrl: string): Promise<PageAuditResult> {
       messengerLinksCount,
       hasPriceMention,
       ctaCount,
+      ctaZones,
       imagesTotal,
       imagesMissingAlt,
       imagesMissingDimensions,
@@ -583,6 +823,24 @@ async function crawlSingleUrl(rawUrl: string): Promise<PageAuditResult> {
       externalLinksCount,
       brokenHrefCount,
       schemaTypes: Array.from(new Set(schemaTypes)),
+      hasViewport,
+      hasAnalytics,
+      hasShareButtons,
+      trustSignalsCount,
+      pdfLinks: Array.from(pdfLinksSet).slice(0, 20),
+      hasFileUploadInput,
+      hasUploadLimitationNotice,
+      hasNethouseCopyright,
+      hasNarrowHoursMention,
+      hasDuplicateHeroMetrics,
+      hasDecisionMakerSegmentation,
+      homepageNarrowH1Match,
+      hasDrawingNotProductBlock,
+      hasResponsibilityBoundaries,
+      caseClaimsFound,
+      technicalPdfFilenames,
+      repeatedCycleMentions,
+      navLinks: navLinks.length > 0 ? navLinks.slice(0, 15) : undefined,
     };
 
     const issues = buildDeterministicIssues(partialResult);
@@ -618,9 +876,599 @@ async function crawlSingleUrl(rawUrl: string): Promise<PageAuditResult> {
   }
 }
 
+function validatePublicCompetitorUrl(rawInput: string): URL | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+  const candidate = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : `https://${trimmed}`;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      !host.includes('.') ||
+      host === 'localhost' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return null;
+    }
+    parsed.hash = '';
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function crawlCompetitorUrl(rawUrl: string): Promise<CompetitorAuditResult> {
+  const parsedUrl = validatePublicCompetitorUrl(rawUrl);
+  if (!parsedUrl) {
+    return {
+      url: rawUrl.trim(),
+      domain: rawUrl.trim(),
+      path: '/',
+      status: 'error',
+      errorMessage: 'Укажите корректный публичный HTTP/HTTPS URL конкурента.',
+      scannedAt: new Date().toISOString(),
+      wordCount: 0,
+      textToHtmlRatio: 0,
+      headingsCount: 0,
+      paragraphCount: 0,
+      listCount: 0,
+      tableCount: 0,
+      imagesTotal: 0,
+      imagesMissingAlt: 0,
+      imagesMissingDimensions: 0,
+      schemaTypes: [],
+      hasCanonical: false,
+      hasOgTags: false,
+      hasViewport: false,
+      ctaCount: 0,
+      formsCount: 0,
+      readabilityScore: null,
+      topKeywords: [],
+      avgTopKeywordDensityPct: 0,
+      lighthouse: {
+        performanceScore: 0,
+        seoScore: 0,
+        accessibilityScore: 0,
+        bestPracticesScore: 0,
+        estimatedLcpMs: 0,
+        clsRisk: 'high',
+        responseTimeMs: 0,
+        htmlSizeKb: 0,
+      },
+    };
+  }
+
+  const targetUrl = parsedUrl.toString();
+  const domain = parsedUrl.hostname.replace(/^www\./i, '');
+  const pathPart = parsedUrl.pathname || '/';
+  const startTime = Date.now();
+
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+    const response = await fetch(targetUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (compatible; SiteAuditBenchmarker/1.0)',
+        Accept: 'text/html,application/xhtml+xml',
+        'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8',
+      },
+    });
+    clearTimeout(timeoutId);
+
+    const responseTimeMs = Date.now() - startTime;
+    const html = await response.text();
+    const htmlSizeKb =
+      Math.round((Buffer.byteLength(html, 'utf8') / 1024) * 10) / 10;
+
+    if (!response.ok) {
+      return {
+        url: targetUrl,
+        domain,
+        path: pathPart,
+        status: 'error',
+        httpStatus: response.status,
+        errorMessage: `Сервер вернул код HTTP ${response.status}`,
+        scannedAt: new Date().toISOString(),
+        wordCount: 0,
+        textToHtmlRatio: 0,
+        headingsCount: 0,
+        paragraphCount: 0,
+        listCount: 0,
+        tableCount: 0,
+        imagesTotal: 0,
+        imagesMissingAlt: 0,
+        imagesMissingDimensions: 0,
+        schemaTypes: [],
+        hasCanonical: false,
+        hasOgTags: false,
+        hasViewport: false,
+        ctaCount: 0,
+        formsCount: 0,
+        readabilityScore: null,
+        topKeywords: [],
+        avgTopKeywordDensityPct: 0,
+        lighthouse: {
+          performanceScore: 0,
+          seoScore: 0,
+          accessibilityScore: 0,
+          bestPracticesScore: 0,
+          estimatedLcpMs: 0,
+          clsRisk: 'high',
+          responseTimeMs,
+          htmlSizeKb,
+        },
+      };
+    }
+
+    const $ = cheerio.load(html);
+    const title = $('head > title').first().text().replace(/\s+/g, ' ').trim();
+    const description =
+      $('meta[name="description"]').attr('content')?.replace(/\s+/g, ' ').trim() ?? '';
+    const canonical = $('link[rel="canonical"]').attr('href')?.trim() ?? '';
+    const ogTitle = $('meta[property="og:title"]').attr('content')?.trim() ?? '';
+    const ogImage = $('meta[property="og:image"]').attr('content')?.trim() ?? '';
+    const hasViewport = $('meta[name="viewport"]').length > 0;
+
+    // Performance / DOM signals from full HTML
+    const domNodesCount = $('*').length;
+    const blockingScriptsCount = $('head script[src]')
+      .filter((_, el) => {
+        const hasAsync = $(el).attr('async') !== undefined;
+        const hasDefer = $(el).attr('defer') !== undefined;
+        const type = ($(el).attr('type') || '').toLowerCase();
+        return !hasAsync && !hasDefer && type !== 'module';
+      })
+      .length;
+    const stylesheetsCount = $('link[rel="stylesheet"]').length;
+
+    const schemaTypes: string[] = [];
+    $('script[type="application/ld+json"]').each((_, el) => {
+      try {
+        const parsed = JSON.parse($(el).text());
+        const collect = (node: unknown) => {
+          if (!node || typeof node !== 'object') return;
+          if (Array.isArray(node)) {
+            node.forEach(collect);
+            return;
+          }
+          const rec = node as Record<string, unknown>;
+          if (typeof rec['@type'] === 'string') {
+            schemaTypes.push(rec['@type']);
+          } else if (Array.isArray(rec['@type'])) {
+            rec['@type'].forEach((t) => {
+              if (typeof t === 'string') schemaTypes.push(t);
+            });
+          }
+          if (rec['@graph']) collect(rec['@graph']);
+        };
+        collect(parsed);
+      } catch {
+        // Ignore malformed JSON-LD
+      }
+    });
+
+    const $contentRoot = $('body').clone();
+    $contentRoot
+      .find(
+        'script, style, noscript, svg, template, header, footer, nav, .site-header, .site-footer, .breadcrumbs, [aria-hidden="true"]',
+      )
+      .remove();
+
+    const h1List: string[] = [];
+    let headingsCount = 0;
+    $contentRoot.find('h1, h2, h3').each((_, el) => {
+      const text = $(el).text().replace(/\s+/g, ' ').trim();
+      if (!text) return;
+      headingsCount += 1;
+      if (el.tagName?.toLowerCase() === 'h1') {
+        h1List.push(text);
+      }
+    });
+
+    const paragraphCount = $contentRoot
+      .find('p')
+      .filter((_, el) => $(el).text().trim().length > 15).length;
+    const listCount = $contentRoot.find('ul, ol').length;
+    const tableCount = $contentRoot.find('table').length;
+
+    const rawText = $contentRoot.text().replace(/\s+/g, ' ').trim();
+    const wordCount = countWords(rawText);
+    const textToHtmlRatio =
+      html.length > 0
+        ? Math.round(
+            (Buffer.byteLength(rawText, 'utf8') / Buffer.byteLength(html, 'utf8')) *
+              1000,
+          ) / 10
+        : 0;
+
+    let imagesTotal = 0;
+    let imagesMissingAlt = 0;
+    let imagesMissingDimensions = 0;
+    $contentRoot.find('img').each((_, el) => {
+      const src = $(el).attr('src') || $(el).attr('data-src') || '';
+      if (!src || src.startsWith('data:image/svg')) return;
+      imagesTotal += 1;
+      const alt = $(el).attr('alt');
+      if (alt === undefined || alt.trim() === '') imagesMissingAlt += 1;
+      if (!$(el).attr('width') && !$(el).attr('height')) {
+        imagesMissingDimensions += 1;
+      }
+    });
+
+    const formsCount = $contentRoot.find('form').length;
+    const ctaCount = $contentRoot
+      .find(
+        'button, input[type="submit"], a.btn, a.button, [class*="btn"], [class*="order"], [class*="feedback"]',
+      )
+      .filter((_, el) => {
+        const text = $(el).text().trim();
+        return text.length > 0 || el.tagName?.toLowerCase() === 'input';
+      }).length;
+
+    const readability = computeFleschKincaidReadability({
+      status: 'done',
+      extractedText: rawText.slice(0, 9000),
+      excerpt: rawText.slice(0, 280),
+      wordCount,
+    });
+
+    const keywordSource = [title, h1List.join(' '), rawText].join(' ');
+    const { topKeywords, avgTopKeywordDensityPct } = extractTopKeywordsFromText(
+      keywordSource,
+      wordCount,
+      6,
+    );
+
+    const lighthouse = computeLighthouseMetrics({
+      responseTimeMs,
+      htmlSizeKb,
+      textToHtmlRatio,
+      imagesTotal,
+      imagesMissingAlt,
+      imagesMissingDimensions,
+      titleLength: title.length,
+      descriptionLength: description.length,
+      h1Count: h1List.length,
+      headingsCount,
+      hasCanonical: Boolean(canonical),
+      hasOgTags: Boolean(ogTitle) && Boolean(ogImage),
+      hasSchema: schemaTypes.length > 0,
+      hasViewport,
+      blockingScriptsCount,
+      stylesheetsCount,
+      domNodesCount,
+      isHttps: (response.url || targetUrl).startsWith('https://'),
+    });
+
+    return {
+      url: targetUrl,
+      domain,
+      path: pathPart,
+      status: 'done',
+      scannedAt: new Date().toISOString(),
+      httpStatus: response.status,
+      finalUrl: response.url,
+      title,
+      description,
+      h1: h1List[0] || '',
+      wordCount,
+      textToHtmlRatio,
+      headingsCount,
+      paragraphCount,
+      listCount,
+      tableCount,
+      imagesTotal,
+      imagesMissingAlt,
+      imagesMissingDimensions,
+      schemaTypes: Array.from(new Set(schemaTypes)),
+      hasCanonical: Boolean(canonical),
+      hasOgTags: Boolean(ogTitle) && Boolean(ogImage),
+      hasViewport,
+      ctaCount,
+      formsCount,
+      readabilityScore: readability.score,
+      topKeywords,
+      avgTopKeywordDensityPct,
+      lighthouse,
+    };
+  } catch (err) {
+    const responseTimeMs = Date.now() - startTime;
+    const message =
+      err instanceof Error
+        ? err.name === 'AbortError'
+          ? 'Превышено время ожидания (15 сек)'
+          : err.message
+        : 'Не удалось загрузить страницу конкурента';
+    return {
+      url: targetUrl,
+      domain,
+      path: pathPart,
+      status: 'error',
+      errorMessage: message,
+      scannedAt: new Date().toISOString(),
+      wordCount: 0,
+      textToHtmlRatio: 0,
+      headingsCount: 0,
+      paragraphCount: 0,
+      listCount: 0,
+      tableCount: 0,
+      imagesTotal: 0,
+      imagesMissingAlt: 0,
+      imagesMissingDimensions: 0,
+      schemaTypes: [],
+      hasCanonical: false,
+      hasOgTags: false,
+      hasViewport: false,
+      ctaCount: 0,
+      formsCount: 0,
+      readabilityScore: null,
+      topKeywords: [],
+      avgTopKeywordDensityPct: 0,
+      lighthouse: {
+        performanceScore: 0,
+        seoScore: 0,
+        accessibilityScore: 0,
+        bestPracticesScore: 0,
+        estimatedLcpMs: 0,
+        clsRisk: 'high',
+        responseTimeMs,
+        htmlSizeKb: 0,
+      },
+    };
+  }
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '8mb' }));
+
+  app.get('/api/user/audit-state', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Пользователь не идентифицирован.' });
+        return;
+      }
+      const domain =
+        typeof req.query.domain === 'string' && req.query.domain.trim()
+          ? req.query.domain.trim()
+          : 'pavelsamuta.com';
+      const data = await loadUserAuditState(
+        uid,
+        req.user?.email ?? '',
+        typeof req.user?.name === 'string' ? req.user.name : undefined,
+        domain,
+      );
+      res.json(data);
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Не удалось загрузить сохраненные данные аудита.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.put('/api/user/audit-state', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Пользователь не идентифицирован.' });
+        return;
+      }
+      const pages = req.body?.pages;
+      if (!Array.isArray(pages)) {
+        res.status(400).json({ error: 'Некорректный формат массива страниц.' });
+        return;
+      }
+      const domain =
+        typeof req.body?.domain === 'string' && req.body.domain.trim()
+          ? req.body.domain.trim()
+          : 'pavelsamuta.com';
+      const siteAudit = (req.body?.siteAudit ?? null) as AiSiteAudit | null;
+
+      const result = await saveUserAuditState(
+        uid,
+        req.user?.email ?? '',
+        typeof req.user?.name === 'string' ? req.user.name : undefined,
+        {
+          domain,
+          pages: pages as PageAuditResult[],
+          siteAudit,
+        },
+      );
+      res.json(result);
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Не удалось сохранить состояние аудита.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/user/audit-runs', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Пользователь не идентифицирован.' });
+        return;
+      }
+      const scannedCount = Number(req.body?.scannedCount ?? 0);
+      const criticalCount = Number(req.body?.criticalCount ?? 0);
+      const warningCount = Number(req.body?.warningCount ?? 0);
+      const avgReadability =
+        typeof req.body?.avgReadability === 'string'
+          ? req.body.avgReadability
+          : null;
+      const domain =
+        typeof req.body?.domain === 'string' && req.body.domain.trim()
+          ? req.body.domain.trim()
+          : 'pavelsamuta.com';
+
+      const runs = await recordUserAuditRun(
+        uid,
+        req.user?.email ?? '',
+        typeof req.user?.name === 'string' ? req.user.name : undefined,
+        {
+          domain,
+          scannedCount: Number.isFinite(scannedCount) ? scannedCount : 0,
+          criticalCount: Number.isFinite(criticalCount) ? criticalCount : 0,
+          warningCount: Number.isFinite(warningCount) ? warningCount : 0,
+          avgReadability,
+        },
+      );
+      res.json({ runs });
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Не удалось сохранить запись о запуске сканирования.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/user/storage', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Пользователь не идентифицирован.' });
+        return;
+      }
+      const inventory = await getUserStorageInventory(
+        uid,
+        req.user?.email ?? '',
+        typeof req.user?.name === 'string' ? req.user.name : undefined,
+      );
+      res.json(inventory);
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Не удалось загрузить список сохраненных данных.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.delete('/api/user/audit-runs', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Пользователь не идентифицирован.' });
+        return;
+      }
+      const runIds = Array.isArray(req.body?.runIds)
+        ? req.body.runIds.map((id: unknown) => Number(id))
+        : undefined;
+      const keepLatest =
+        typeof req.body?.keepLatest === 'number' ? req.body.keepLatest : undefined;
+      const deleteAll = Boolean(req.body?.deleteAll);
+
+      const result = await deleteUserAuditRuns(
+        uid,
+        req.user?.email ?? '',
+        typeof req.user?.name === 'string' ? req.user.name : undefined,
+        { runIds, keepLatest, deleteAll },
+      );
+      res.json(result);
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Не удалось удалить записи истории запусков.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.delete('/api/user/audit-snapshots', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Пользователь не идентифицирован.' });
+        return;
+      }
+      const snapshotIds = Array.isArray(req.body?.snapshotIds)
+        ? req.body.snapshotIds.map((id: unknown) => Number(id))
+        : undefined;
+      const keepLatest =
+        typeof req.body?.keepLatest === 'number' ? req.body.keepLatest : undefined;
+      const deleteAll = Boolean(req.body?.deleteAll);
+
+      const result = await deleteUserPageSnapshots(
+        uid,
+        req.user?.email ?? '',
+        typeof req.user?.name === 'string' ? req.user.name : undefined,
+        { snapshotIds, keepLatest, deleteAll },
+      );
+      res.json(result);
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Не удалось удалить снимки страниц.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/user/audit-snapshots/:id/prune', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Пользователь не идентифицирован.' });
+        return;
+      }
+      const snapshotId = Number(req.params.id);
+      if (!Number.isInteger(snapshotId) || snapshotId <= 0) {
+        res.status(400).json({ error: 'Некорректный идентификатор снимка.' });
+        return;
+      }
+      const stripExtractedText = Boolean(req.body?.stripExtractedText);
+      const removeErroredAndIdle = Boolean(req.body?.removeErroredAndIdle);
+      const olderThanDays =
+        typeof req.body?.olderThanDays === 'number'
+          ? req.body.olderThanDays
+          : undefined;
+
+      const result = await pruneUserSnapshotPages(
+        uid,
+        req.user?.email ?? '',
+        typeof req.user?.name === 'string' ? req.user.name : undefined,
+        {
+          snapshotId,
+          stripExtractedText,
+          removeErroredAndIdle,
+          olderThanDays,
+        },
+      );
+      res.json(result);
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Не удалось оптимизировать снимок страниц.';
+      res.status(500).json({ error: message });
+    }
+  });
 
   app.post('/api/audit/scan-batch', async (req, res) => {
     try {
@@ -638,6 +1486,43 @@ async function startServer() {
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Ошибка пакетного сканирования';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/audit/competitor-benchmark', async (req, res) => {
+    try {
+      const urlsInput = req.body?.urls;
+      if (!Array.isArray(urlsInput) || urlsInput.length === 0) {
+        res.status(400).json({
+          error: 'Передайте от 1 до 3 URL конкурентов для сравнения.',
+        });
+        return;
+      }
+      const urls = Array.from(
+        new Set(
+          urlsInput
+            .filter(
+              (u): u is string => typeof u === 'string' && u.trim().length > 0,
+            )
+            .map((u) => u.trim()),
+        ),
+      ).slice(0, 3);
+
+      if (urls.length === 0) {
+        res.status(400).json({
+          error: 'Список URL конкурентов пуст.',
+        });
+        return;
+      }
+
+      const results = await Promise.all(urls.map((u) => crawlCompetitorUrl(u)));
+      res.json({ results });
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Ошибка при анализе страниц конкурентов';
       res.status(500).json({ error: message });
     }
   });
@@ -679,7 +1564,7 @@ ${(page.extractedText || page.excerpt || '').slice(0, 5500)}
         contents: prompt,
         config: {
           systemInstruction:
-            'Ты ведущий SEO-стратег, B2B-маркетолог и технический редактор промышленного консалтинга. Отвечай строго на русском языке, конкретно, опираясь только на переданные данные страницы.',
+            `Ты ведущий SEO-стратег, B2B-маркетолог и технический редактор промышленного консалтинга. Отвечай строго на русском языке, конкретно, опираясь только на переданные данные страницы.\n\n${NETHOUSE_PLATFORM_GUIDE}`,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -795,7 +1680,7 @@ ${JSON.stringify(summaryPayload, null, 2)}
         contents: prompt,
         config: {
           systemInstruction:
-            'Ты директор по SEO и B2B-контент-маркетингу. Отвечай на русском языке четко, системно, ссылаясь на конкретные разделы и URL из переданной сводки.',
+            `Ты директор по SEO и B2B-контент-маркетингу. Отвечай на русском языке четко, системно, ссылаясь на конкретные разделы и URL из переданной сводки.\n\n${NETHOUSE_PLATFORM_GUIDE}`,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -866,6 +1751,102 @@ ${JSON.stringify(summaryPayload, null, 2)}
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Ошибка стратегического AI-аудита';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/audit/chat', async (req, res) => {
+    try {
+      const messagesInput = req.body?.messages;
+      const requestedModel = String(req.body?.model || 'gemini-4-hydrogen');
+      const roleKey = String(req.body?.role || 'seo');
+      const useSearchGrounding = Boolean(req.body?.useSearchGrounding);
+      const siteContext = req.body?.siteContext;
+
+      if (!Array.isArray(messagesInput) || messagesInput.length === 0) {
+        res.status(400).json({ error: 'Передайте историю сообщений диалога.' });
+        return;
+      }
+
+      const ai = getGeminiClient();
+
+      const allowedModels = new Set([
+        'gemini-4-hydrogen',
+        'gemini-4-carbon',
+        'gemini-3.1-flash-lite',
+      ]);
+      // Google Search Grounding uses gemini-4-hydrogen
+      const modelToUse = useSearchGrounding
+        ? 'gemini-4-hydrogen'
+        : allowedModels.has(requestedModel)
+          ? requestedModel
+          : 'gemini-4-hydrogen';
+
+      const roleInstructions: Record<string, string> = {
+        seo: 'Ты ведущий технический SEO-архитектор. Специализируешься на распределении PageRank, перелинковке, устранении каннибализации, Schema.org и структуре ЧПУ.',
+        eeat: 'Ты главный технический редактор промышленного B2B-портала. Оцениваешь глубину раскрытия тем, точность применения ГОСТ/ЕСКД, фактор доверия E-E-A-T и полноту семантики.',
+        conversion:
+          'Ты B2B-маркетолог и специалист по CRO (оптимизации конверсии) для инженерных и CAD/R&D услуг. Помогаешь превращать информационный трафик статей в заявки.',
+      };
+
+      const contextSnippet = siteContext
+        ? `\n\nАктуальные данные краулинга сайта pavelsamuta.com:\n${JSON.stringify(siteContext).slice(0, 7500)}`
+        : '';
+
+      const systemInstruction = `${
+        roleInstructions[roleKey] ?? roleInstructions.seo
+      } Отвечай строго на русском языке, структурно, с опорой на фактические URL и метрики сайта pavelsamuta.com.\n\n${NETHOUSE_PLATFORM_GUIDE}${contextSnippet}`;
+
+      const contents = messagesInput
+        .filter(
+          (m: unknown): m is { role: 'user' | 'model'; text: string } =>
+            Boolean(m) &&
+            typeof m === 'object' &&
+            ((m as { role?: string }).role === 'user' ||
+              (m as { role?: string }).role === 'model') &&
+            typeof (m as { text?: string }).text === 'string',
+        )
+        .slice(-16)
+        .map((m) => ({
+          role: m.role,
+          parts: [{ text: m.text }],
+        }));
+
+      const response = await ai.models.generateContent({
+        model: modelToUse,
+        contents,
+        config: {
+          systemInstruction,
+          ...(useSearchGrounding ? { tools: [{ googleSearch: {} }] } : {}),
+        },
+      });
+
+      const rawChunks =
+        response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+      const sources: Array<{ uri: string; title: string }> = [];
+      const seenUris = new Set<string>();
+
+      for (const chunk of rawChunks) {
+        const web = (chunk as { web?: { uri?: string; title?: string } }).web;
+        if (web?.uri && !seenUris.has(web.uri)) {
+          seenUris.add(web.uri);
+          sources.push({
+            uri: web.uri,
+            title: web.title || web.uri,
+          });
+        }
+      }
+
+      res.json({
+        reply:
+          response.text ??
+          'Модель не вернула текстовый ответ. Попробуйте переформулировать запрос.',
+        modelUsed: modelToUse,
+        sources,
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Ошибка AI-ассистента';
       res.status(500).json({ error: message });
     }
   });

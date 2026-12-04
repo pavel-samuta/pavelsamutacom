@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { SECTION_LABELS } from '../data/targetUrls.ts';
 import type { AiPageAudit, PageAuditResult } from '../types/audit.ts';
+import { computeFleschKincaidReadability } from '../utils/auditAnalytics.ts';
 
 interface PageInspectorProps {
   page: PageAuditResult;
@@ -66,6 +67,7 @@ export function PageInspector({
 
   const issues = page.issues ?? [];
   const ai = page.aiAudit;
+  const readability = computeFleschKincaidReadability(page);
 
   return (
     <div className="bg-white border border-slate-200 rounded-lg flex flex-col h-full overflow-hidden">
@@ -225,6 +227,44 @@ export function PageInspector({
                   <div className="font-mono tabular-nums font-semibold text-slate-900 mt-0.5">
                     {inboundUrls.length} / {page.internalLinksCount ?? 0}
                   </div>
+                </div>
+                <div className="col-span-2 sm:col-span-3 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-slate-500">Читаемость текста (Flesch-Kincaid)</div>
+                    <div className="font-mono tabular-nums font-semibold text-slate-900 mt-0.5">
+                      {readability.score !== null ? (
+                        <>
+                          <span
+                            className={
+                              readability.tier === 'easy'
+                                ? 'text-emerald-700'
+                                : readability.tier === 'optimal'
+                                  ? 'text-blue-700'
+                                  : readability.tier === 'hard'
+                                    ? 'text-amber-600'
+                                    : 'text-red-600'
+                            }
+                          >
+                            {readability.score.toFixed(1)} / 100
+                          </span>
+                          <span className="font-sans font-medium text-slate-600 ml-2">
+                            · {readability.tierLabel}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-slate-500 font-sans font-normal">
+                          {readability.tierLabel}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {readability.score !== null && (
+                    <div className="text-[11px] font-mono tabular-nums text-slate-500">
+                      {readability.avgWordsPerSentence} сл./предл. ·{' '}
+                      {readability.avgSyllablesPerWord} сл./слово · Класс{' '}
+                      {readability.gradeLevel}
+                    </div>
+                  )}
                 </div>
               </div>
               <div className="mt-3 pt-3 border-t border-slate-100 text-xs text-slate-600 space-y-1">

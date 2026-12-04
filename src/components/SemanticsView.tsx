@@ -7,6 +7,8 @@ import {
   findCannibalizationPairs,
   findDuplicates,
 } from '../utils/auditAnalytics.ts';
+import { LinkEquityChart } from './LinkEquityChart.tsx';
+import { SemanticDensityPanel } from './SemanticDensityPanel.tsx';
 
 interface SemanticsViewProps {
   pages: PageAuditResult[];
@@ -45,6 +47,12 @@ export function SemanticsView({
           Семантика, дубли, каннибализация и перелинковка
         </h1>
       </div>
+
+      {/* 0. Semantic Density Top-10 Keyword Bar Chart */}
+      <SemanticDensityPanel pages={pages} onInspectUrl={onInspectUrl} />
+
+      {/* 0b. D3 Link Equity Distribution Flow & Connectivity */}
+      <LinkEquityChart pages={pages} onInspectUrl={onInspectUrl} />
 
       {/* 1. Keyword / Topic Cannibalization */}
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">

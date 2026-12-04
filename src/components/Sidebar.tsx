@@ -28,6 +28,7 @@ interface SidebarProps {
   totalCount: number;
   onExportCsv: () => void;
   onExportMarkdown: () => void;
+  onOpenExportModal: () => void;
   onAddUrls: (rawUrls: string[]) => void;
   onRescanAll: () => void;
   mobileOpen: boolean;
@@ -47,6 +48,7 @@ export function Sidebar({
   totalCount,
   onExportCsv,
   onExportMarkdown,
+  onOpenExportModal,
   onAddUrls,
   onRescanAll,
   mobileOpen,
@@ -118,6 +120,7 @@ export function Sidebar({
             ['overview', 'Обзор'],
             ['registry', 'Реестр страниц'],
             ['semantics', 'Семантика и дубли'],
+            ['topology3d', '3D-карта'],
             ['strategy', 'AI-стратегия'],
           ] as Array<[ActiveTab, string]>
         ).map(([id, label]) => (
@@ -276,6 +279,15 @@ export function Sidebar({
         >
           <Plus className="w-3.5 h-3.5" />
           Добавить URL в список
+        </button>
+        <button
+          type="button"
+          onClick={onOpenExportModal}
+          disabled={scannedCount === 0}
+          className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-45 rounded-md transition-colors cursor-pointer"
+        >
+          <Download className="w-3.5 h-3.5" />
+          Выгрузить отчет
         </button>
         <div className="grid grid-cols-2 gap-2">
           <button

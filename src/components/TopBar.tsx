@@ -1,4 +1,5 @@
-import { Menu, Play, Square } from 'lucide-react';
+import { LogIn, LogOut, Menu, Play, Square } from 'lucide-react';
+import { useAuth } from '../contexts/AuthContext.tsx';
 import type { ActiveTab } from '../types/audit.ts';
 
 interface TopBarProps {
@@ -14,6 +15,7 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string }> = [
   { id: 'overview', label: 'Обзор' },
   { id: 'registry', label: 'Реестр страниц' },
   { id: 'semantics', label: 'Семантика и дубли' },
+  { id: 'topology3d', label: '3D-карта' },
   { id: 'strategy', label: 'AI-стратегия' },
 ];
 
@@ -25,8 +27,12 @@ export function TopBar({
   onStopScan,
   onToggleMobileSidebar,
 }: TopBarProps) {
+  const { user, loading, signInWithGoogle, signOutUser } = useAuth();
+  const accountLabel =
+    user?.displayName?.trim() || user?.email?.split('@')[0] || 'Профиль';
+
   return (
-    <header className="sticky top-0 z-30 h-14 bg-white border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-8">
+    <header className="sticky top-0 z-30 h-14 bg-white border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-4 lg:gap-8">
       <div className="flex items-center gap-3 min-w-0">
         <button
           type="button"
@@ -43,7 +49,7 @@ export function TopBar({
 
       <nav
         aria-label="Основные разделы аудита"
-        className="hidden md:flex items-center gap-6 overflow-x-auto"
+        className="hidden md:flex items-center gap-5 lg:gap-6 overflow-x-auto"
       >
         {NAV_ITEMS.map((item) => {
           const isActive = activeTab === item.id;
@@ -67,7 +73,38 @@ export function TopBar({
         })}
       </nav>
 
-      <div className="flex items-center shrink-0">
+      <div className="flex items-center gap-2.5 shrink-0">
+        {!loading &&
+          (user ? (
+            <div className="hidden sm:flex items-center gap-2 border border-slate-200 bg-slate-50 px-2.5 py-1.5 rounded-md">
+              <span
+                title={user.email ?? accountLabel}
+                className="text-xs font-medium text-slate-700 max-w-[130px] truncate whitespace-nowrap"
+              >
+                {accountLabel}
+              </span>
+              <button
+                type="button"
+                onClick={() => void signOutUser()}
+                title="Выйти из аккаунта"
+                aria-label="Выйти из аккаунта"
+                className="text-slate-500 hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void signInWithGoogle()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600"
+            >
+              <LogIn className="w-3.5 h-3.5 text-slate-500" />
+              <span className="hidden sm:inline">Войти через Google</span>
+              <span className="sm:hidden">Войти</span>
+            </button>
+          ))}
+
         {isScanning ? (
           <button
             type="button"
